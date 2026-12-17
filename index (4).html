@@ -1,0 +1,969 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Virtual Robot Lab</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;font:14px system-ui,sans-serif;background:#1b2027;color:#eee}
+  canvas{display:block;touch-action:none}
+  #panel{position:fixed;top:12px;left:12px;width:300px;max-height:calc(100% - 100px);overflow:auto;background:#11151bee;border-radius:10px;padding:14px;box-sizing:border-box}
+  h1{font-size:17px;margin:0 0 8px}
+  p{margin:6px 0;color:#aab4c0;line-height:1.4}
+  button,.file{display:inline-block;background:#2f6fed;color:#fff;border:0;border-radius:6px;padding:8px 10px;cursor:pointer;margin:4px 4px 0 0;font:inherit}
+  input[type=file]{display:none}
+  .cell{border-top:1px solid #333c47;margin-top:10px;padding-top:8px}
+  .cell b{display:block;word-break:break-all}
+  .cell label{display:inline-block;margin:4px 6px 0 0}
+  .cell input,.cell select{width:58px;background:#222933;color:#eee;border:1px solid #444;border-radius:4px;padding:3px}
+  #msg{color:#ffcf66;white-space:pre-line}
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script type="importmap">
+{"imports":{
+ "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+ "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="panel">
+  <h1>Virtual Robot Lab</h1>
+  <div id="runui">
+    <button id="play">Pause simulation</button>
+    <button id="restart">Restart</button>
+    <label style="white-space:nowrap;display:inline-block;margin:4px 6px 0 0">Speed <select id="speed" style="background:#222933;color:#eee;border:1px solid #444;border-radius:4px;padding:4px">
+      <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+    <button id="visitor">Walk-only mode</button>
+  </div>
+  <p id="msg"></p>
+  <div id="edit">
+    <p><b>Click a yellow cell space</b> to upload that cell (<b>.rspag</b> or <b>.glb</b>). <b>Click an orange strip between two cells</b> to upload a fence there. You can also drop a file on a space. The spaces and everything beside them grow to fit each cell. The outer walls beside the cells are glass.</p>
+    <label>Lab width, left to right (m) <input id="labw" type="number" min="5" step="0.5" style="width:64px;background:#222933;color:#eee;border:1px solid #444;border-radius:4px;padding:3px"></label><br>
+    <label>Clearance around each cell (m) <input id="clear" type="number" min="0" max="5" step="0.25" style="width:56px;background:#222933;color:#eee;border:1px solid #444;border-radius:4px;padding:3px"></label><br>
+    <input id="slotfile" type="file" accept=".glb,.rspag" hidden>
+    <label class="file">Upload several<input id="files" type="file" multiple accept=".glb,.rspag"></label>
+    <label class="file">Upload 2D plan<input id="plan" type="file" accept="image/*"></label>
+    <button id="top">Top view</button>
+    <button id="scalebtn">Set plan scale</button>
+    <div id="planui" class="cell" hidden>
+      <b>Floor plan</b>
+      <label>Width (m) <input id="pw" type="number" step="0.1" min="0.1"></label>
+      <label>Left/right (m) <input id="px" type="number" step="0.1"></label>
+      <label>Front/back (m) <input id="pz" type="number" step="0.1"></label>
+      <label>Turn (°) <input id="prot" type="number" step="1"></label>
+      <label>Opacity <input id="pop" type="number" step="0.1" min="0.1" max="1"></label>
+    </div>
+    <button id="save">Save layout</button>
+    <label class="file">Load layout<input id="layout" type="file" accept=".json"></label>
+    <div id="cells"></div>
+  </div>
+  <p><b>Headset:</b> left stick walks, right stick turns, trigger on the floor teleports. A wrist menu on your left hand has Play / Pause, Restart and Speed: point the right controller at it and pull the trigger. Button A = play/pause, B = restart.<br><b>PC:</b> drag to look, W A S D to walk, Space = play/pause.</p>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+const $ = id => document.getElementById(id);
+const say = t => $('msg').textContent = t;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fb3c8);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 500);
+camera.position.set(0, 1.65, 0);
+camera.rotation.order = 'YXZ';
+const rig = new THREE.Group();
+rig.add(camera);
+rig.position.set(-7.1, 0, 10.4);
+scene.add(rig);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556070, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(5, 10, 3);
+scene.add(sun);
+
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(100, 100), new THREE.MeshStandardMaterial({ color: 0x6b7078 }));
+floor.rotation.x = -Math.PI / 2;
+floor.position.y = -0.005;
+scene.add(floor, new THREE.GridHelper(100, 100, 0x444444, 0x585d64));
+
+// ---------- cells ----------
+const loader = new GLTFLoader();
+const cells = [];
+let playing = true;
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem('vrlab-layout3')) || {}; } catch {}
+
+const layoutData = () => Object.fromEntries(cells.map(c => [c.name, c.t]));
+
+// ---------- the lab, traced from the layout drawing ----------
+// Positions are in the drawing's own units (x 10-717, y 17-783). The real size comes from the lab-width
+// box, and the cell columns stretch to fit whatever cells are imported.
+const WALL_H = 3;
+const BOX = { x0: 10, x1: 717, y0: 17, y1: 783 };
+const labSet = { w: 30, clear: 1, ...saved.__lab };
+let visitor = false;
+const lab = new THREE.Group();
+const slotMarks = [];
+scene.add(lab);
+
+// stretchable bands: the two cell columns (x) and the strips between the cell dividers (y)
+const COLS = [[10, 148], [588, 717]];
+const YB = [17, 100, 187, 200, 265, 298, 353, 408, 580];
+const segX = [1, 1], segY = Array(YB.length - 1).fill(1);
+const stretch = (v, edges, scale) => {
+  let m = v;
+  for (let k = 0; k < scale.length; k++) {
+    const [a, b] = edges(k);
+    m += (scale[k] - 1) * (v >= b ? b - a : v > a ? v - a : 0);
+  }
+  return m;
+};
+const mapX = v => stretch(v, k => COLS[k], segX);
+const mapY = v => stretch(v, k => [YB[k], YB[k + 1]], segY);
+const K = () => labSet.w / (BOX.x1 - BOX.x0);
+const X = v => (mapX(v) - (mapX(BOX.x0) + mapX(BOX.x1)) / 2) * K();
+const Z = v => (mapY(v) - (mapY(BOX.y0) + mapY(BOX.y1)) / 2) * K();
+
+// wall lines: [x1, y1, x2, y2, doors]; a door is a position, or [position, width in m, 'shutter']
+const WALLS = [
+  // outer shell, and the entrance hall below the building
+  [10, 17, 717, 17, [[178, 2]]], [10, 580, 10, 783],   // the gap at the top of the left pathway is the door you drew there
+  [717, 17, 717, 62], [717, 432, 717, 580],   // the stretches between are glass (see GLASS)
+  [10, 783, 235, 783, [[110, 2.4]]], [235, 580, 235, 783],
+  [10, 580, 148, 580], [208, 580, 717, 580],       // open between 148 and 208: entrance into the pathway
+  // training room (the inspection area beside it is open)
+  [208, 62, 406, 62], [208, 62, 208, 253, [112]], [208, 253, 406, 253], [406, 62, 406, 253, [160]],
+  // simulation room, AR/VR space, ABB office
+  [208, 311, 208, 580, [510]], [208, 311, 525, 311, [325, 428]], [364, 311, 364, 463],
+  [208, 463, 525, 463], [525, 311, 525, 580],
+  // store room and pantry
+  [525, 432, 717, 432, [[590, 2.4, 'shutter']]],   // the store-room door has the roller shutter
+  [588, 62, 717, 62], [588, 62, 588, 150, [125]], [588, 150, 717, 150],
+  // door across the top pathway
+  [492, 17, 492, 62, [40]],
+  // no walls beside the cells; fences are uploaded between them
+];
+// glass outer walls beside the cells: the whole left side, and the right side from the pantry down to the store room
+const GLASS = [[10, 17, 10, 580], [717, 62, 717, 432]];
+const ROOMS = [
+  ['Training Room', 307, 155], ['Inspection Area', 466, 155],
+  ['Simulation Room', 286, 388], ['AR / VR Space', 445, 388],
+  ['ABB Office', 367, 520], ['Store Room', 621, 506], ['Pantry', 652, 106], ['Entrance', 122, 680],
+  ['Pathway', 415, 40], ['Pathway', 178, 300], ['Pathway', 367, 282], ['Pathway', 557, 250],
+];
+const PATHS = [[148, 17, 208, 580], [148, 17, 717, 62], [208, 253, 527, 311], [527, 62, 588, 432], [148, 580, 208, 783]];
+// cells 1-7: [left, top, right, bottom] - the full band each cell occupies
+const SLOTS = [
+  [10, 408, 148, 580], [10, 298, 148, 408], [10, 200, 148, 298], [10, 100, 148, 200], [10, 17, 148, 100],
+  [588, 187, 717, 265], [588, 265, 717, 353],
+  // fences between neighbouring cells (indices 7-11)
+  [10, 88, 148, 112], [10, 188, 148, 212], [10, 286, 148, 310], [10, 396, 148, 420], [588, 253, 717, 277],
+];
+const NCELLS = 7;
+const previews = {};   // picture of an uploaded .rspag, standing in a cell space
+
+function labelAt(text, x, z, height, flat) {
+  const cv = document.createElement('canvas');
+  const g = cv.getContext('2d');
+  g.font = 'bold 64px system-ui, sans-serif';
+  cv.width = Math.ceil(g.measureText(text).width) + 40;
+  cv.height = 96;
+  g.fillStyle = '#11151b';
+  g.fillRect(0, 0, cv.width, cv.height);
+  g.fillStyle = '#fff';
+  g.font = 'bold 64px system-ui, sans-serif';
+  g.textBaseline = 'middle';
+  g.fillText(text, 20, 50);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex }));
+  sp.scale.set(0.42 * cv.width / cv.height, 0.42, 1);
+  sp.position.set(x, flat ? 1.2 : height, z);
+  lab.add(sp);
+  return sp;
+}
+const label = (text, px, py, height, flat) => labelAt(text, X(px), Z(py), height, flat);
+
+function slab(w, h, d, x, y, z, color) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshStandardMaterial({ color }));
+  m.position.set(x, y, z);
+  lab.add(m);
+  return m;
+}
+
+const glassMat = new THREE.MeshStandardMaterial({ color: 0xa8dcff, transparent: true, opacity: 0.25,
+  roughness: 0.05, side: THREE.DoubleSide, depthWrite: false });
+const frameMat = new THREE.MeshStandardMaterial({ color: 0x5f8fb5 });
+// a floor-to-ceiling glass wall with a metal frame, along one of the drawing's straight lines
+function glassWall(x1, y1, x2, y2) {
+  const across = y1 === y2;
+  const a = across ? X(x1) : Z(y1), b = across ? X(x2) : Z(y2), f = across ? Z(y1) : X(x1);
+  const put = (len, h, th, at, y, mat) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(across ? len : th, h, across ? th : len), mat);
+    m.position.set(across ? at : f, y, across ? f : at);
+    lab.add(m);
+  };
+  const len = b - a, mid = (a + b) / 2;
+  put(len, WALL_H, 0.03, mid, WALL_H / 2, glassMat);
+  for (const y of [0.04, WALL_H - 0.04]) put(len, 0.08, 0.16, mid, y, frameMat);   // bottom and top rails
+  const panels = Math.max(1, Math.round(len / 1.5));
+  for (let i = 0; i <= panels; i++) put(0.08, WALL_H, 0.1, a + len * i / panels, WALL_H / 2, frameMat);
+}
+
+function shutter(across, fixed, c, w) {   // a roller shutter, rolled up: housing above the door, guide rails at the sides
+  const x = across ? c : fixed, z = across ? fixed : c;
+  const put = (dx, dz, h, y, color) => slab(across ? dx : dz, h, across ? dz : dx, x, y, z, color);
+  put(w + 0.3, 0.3, 0.4, 2.4, 0x9aa1a9);                      // roll housing
+  for (const side of [-1, 1]) {
+    const m = slab(across ? 0.08 : 0.2, 2.2, across ? 0.2 : 0.08, x + (across ? side * w / 2 : 0), 1.1, z + (across ? 0 : side * w / 2), 0x59636e);
+  }
+  labelAt('Shutter', across ? x : x + 0.9, across ? z + 0.9 : z, 2.9);
+}
+
+function buildLab() {
+  lab.traverse(o => { o.geometry?.dispose(); o.material?.map?.dispose(); });
+  lab.clear();
+  for (const [x1, y1, x2, y2] of PATHS)
+    slab(X(x2) - X(x1), 0.004, Z(y2) - Z(y1), (X(x1) + X(x2)) / 2, -0.001, (Z(y1) + Z(y2)) / 2, 0x8a9099);
+
+  for (const [x1, y1, x2, y2, doors = []] of WALLS) {
+    const across = y1 === y2;
+    const a0 = across ? X(x1) : Z(y1), b0 = across ? X(x2) : Z(y2), fixed = across ? Z(y1) : X(x1);
+    const piece = (a, b, h, y) => {
+      if (b - a < 0.001) return;
+      if (a === a0) a -= 0.06;
+      if (b === b0) b += 0.06;
+      slab(across ? b - a : 0.12, h, across ? 0.12 : b - a,
+        across ? (a + b) / 2 : fixed, y, across ? fixed : (a + b) / 2, 0xe8e4da);
+    };
+    let at = a0;
+    for (const d of doors) {
+      const [pos, w = 1.2, type] = Array.isArray(d) ? d : [d];
+      const c = across ? X(pos) : Z(pos);
+      piece(at, c - w / 2, WALL_H, WALL_H / 2);
+      if (type === 'shutter') shutter(across, fixed, c, w);
+      else piece(c - w / 2, c + w / 2, WALL_H - 2.2, 2.2 + (WALL_H - 2.2) / 2);   // lintel over the door
+      at = c + w / 2;
+    }
+    piece(at, b0, WALL_H, WALL_H / 2);
+  }
+
+  for (const g of GLASS) glassWall(...g);
+
+  SLOTS.forEach(([x1, y1, x2, y2], i) => {
+    const xa = X(x1), xb = X(x2), za = Z(y1), zb = Z(y2);
+    const w = xb - xa, d = zb - za, x = (xa + xb) / 2, z = (za + zb) / 2;
+    const ins = 0.1, fence = i >= NCELLS;
+    const mk = new THREE.Group();   // shown only while the space is empty
+    const floor = slab(w - 2 * ins, 0.012, d - (fence ? 0 : 2 * ins), x, 0.006, z, fence ? 0xff7a00 : 0xffc400);
+    floor.material.transparent = true;
+    floor.material.opacity = fence ? 0.55 : 0.25;
+    mk.add(floor);                  // (adding it here takes it out of the lab group)
+    if (!fence)
+      for (const side of [-1, 1]) {
+        slab(w - 2 * ins, 0.01, 0.08, x, 0.008, z + side * (d / 2 - ins), 0xffc400);
+        slab(0.08, 0.01, d - 2 * ins, x + side * (w / 2 - ins), 0.008, z, 0xffc400);
+      }
+    if (!fence) labelAt('Cell-' + (i + 1), x, z, 2.7);
+    mk.add(labelAt(fence ? '+ Upload fence ' + (i - NCELLS + 1) : '+ Upload cell ' + (i + 1), x, z + (fence ? 0 : 0.8), 0, true));
+    lab.add(mk);
+    slotMarks[i] = mk;
+  });
+  for (const [text, px, py] of ROOMS) label(text, px, py, 2.6);
+  refreshSlots();
+}
+
+// grow the cell columns and bands so every imported cell fits
+function relayout() {
+  segX.fill(1);
+  segY.fill(1);
+  SLOTS.forEach(([x1, y1, x2, y2], i) => {
+    const c = cells.find(c => c.slot === i);
+    if (!c || i >= NCELLS) return;
+    const box = new THREE.Box3().setFromObject(c.fix);
+    if (box.isEmpty()) return;
+    const size = box.getSize(new THREE.Vector3()), pad = 2 * labSet.clear + 0.4;
+    const col = x1 < 300 ? 0 : 1;
+    segX[col] = Math.min(8, Math.max(segX[col], (size.x + pad) / ((x2 - x1) * K())));
+    const ratio = Math.min(8, (size.z + pad) / ((y2 - y1) * K()));
+    for (let k = 0; k < segY.length; k++)
+      if (YB[k] >= y1 && YB[k + 1] <= y2) segY[k] = Math.max(segY[k], ratio);
+  });
+  buildLab();
+  for (const c of cells) if (c.slot >= NCELLS && c.t.fit) {
+    const [x1, , x2] = SLOTS[c.slot];
+    c.t.scale = +((X(x2) - X(x1)) / Math.max(c.raw.x, c.raw.z)).toFixed(4);
+  }
+  cells.forEach(apply);
+  cells.forEach(c => {
+    c.inputs.ox.value = c.t.ox;
+    c.inputs.scale.value = c.t.scale;
+    c.inputs.rot.value = c.t.rot;
+  });
+  placePreviews();
+  fitTop();
+}
+
+function syncLabUI() {
+  $('labw').value = labSet.w;
+  $('clear').value = labSet.clear;
+}
+syncLabUI();
+$('labw').onchange = e => {
+  const v = parseFloat(e.target.value);
+  if (!(v >= 5 && v <= 500)) { e.target.value = labSet.w; return; }
+  labSet.w = v;
+  remember();
+  relayout();
+};
+$('clear').onchange = e => {
+  const v = parseFloat(e.target.value);
+  if (!(v >= 0 && v <= 5)) { e.target.value = labSet.clear; return; }
+  labSet.clear = v;
+  remember();
+  relayout();
+};
+buildLab();
+
+// where a newly uploaded cell goes: the number in its file name, else the next empty cell
+function slotIndex(name) {
+  const f = name.match(/fence[\s_-]*0*([1-5])(?!\d)/i);
+  if (f) return NCELLS + f[1] - 1;
+  const n = name.match(/cell[\s_-]*0*([1-7])(?!\d)/i);
+  if (n) return n[1] - 1;
+  const free = SLOTS.slice(0, NCELLS).findIndex((_, i) => !cells.some(c => c.slot === i) && !previews[i]);
+  return free < 0 ? 0 : free;
+}
+const slotName = i => i < NCELLS ? 'Cell-' + (i + 1) : 'Fence-' + (i - NCELLS + 1);
+function slotCentre(i) {
+  const [x1, y1, x2, y2] = SLOTS[i];
+  return { x: (X(x1) + X(x2)) / 2, z: (Z(y1) + Z(y2)) / 2 };
+}
+function slotAt(p) {
+  const hit = ([x1, y1, x2, y2]) => p.x > X(x1) && p.x < X(x2) && p.z > Z(y1) && p.z < Z(y2);
+  const f = SLOTS.findIndex((r, i) => i >= NCELLS && hit(r));   // fence strips sit on the cell borders, so they win
+  return f >= 0 ? f : SLOTS.findIndex(hit);
+}
+function refreshSlots() {
+  slotMarks.forEach((m, i) => m.visible = !visitor && !cells.some(c => c.slot === i) && !previews[i]);
+}
+
+// ---------- keep uploaded cells on this device, so they need uploading only once ----------
+const db = new Promise(res => {
+  try {
+    const r = indexedDB.open('vrlab', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('cells');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => res(null);
+  } catch { res(null); }
+});
+async function store(mode, fn) {
+  const d = await db;
+  if (!d) return;
+  return new Promise(res => {
+    const tx = d.transaction('cells', mode);
+    const q = fn(tx.objectStore('cells'));
+    tx.oncomplete = () => res(q?.result);
+    tx.onerror = tx.onabort = () => res();
+  });
+}
+
+// ---------- 2D floor plan ----------
+let plan = null, planImage = null;
+const planSet = { w: 10, x: 0, z: 0, rot: 0, op: 1 };
+Object.assign(planSet, saved.__plan);
+const planKeys = { pw: 'w', px: 'x', pz: 'z', prot: 'rot', pop: 'op' };
+
+function applyPlan() {
+  for (const [id, k] of Object.entries(planKeys)) $(id).value = +planSet[k].toFixed(3);
+  if (!plan) return;
+  const img = plan.material.map.image;
+  plan.scale.set(planSet.w, planSet.w * img.height / img.width, 1);
+  plan.position.set(planSet.x, 0.004, planSet.z);
+  plan.rotation.set(-Math.PI / 2, 0, THREE.MathUtils.degToRad(planSet.rot));
+  plan.material.opacity = planSet.op;
+}
+
+async function showPlan(url) {
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  // headset GPUs limit texture size
+  const k = Math.min(1, 4096 / Math.max(img.width, img.height));
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(img.width * k);
+  cv.height = Math.round(img.height * k);
+  const g = cv.getContext('2d');
+  g.fillStyle = '#fff';  // keeps black lines visible on transparent sketches
+  g.fillRect(0, 0, cv.width, cv.height);
+  g.drawImage(img, 0, 0, cv.width, cv.height);
+  planImage = cv.toDataURL('image/png');
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  if (plan) { scene.remove(plan); plan.material.map.dispose(); }
+  plan = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false }));
+  scene.add(plan);
+  $('planui').hidden = false;
+  applyPlan();
+}
+
+for (const [id, k] of Object.entries(planKeys)) $(id).oninput = e => {
+  const v = parseFloat(e.target.value);
+  if (Number.isNaN(v) || ((k === 'w' || k === 'op') && v <= 0)) return;
+  planSet[k] = v;
+  const typed = e.target.value;
+  applyPlan();
+  e.target.value = typed;
+  remember();
+};
+
+$('plan').onchange = e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = async () => {
+    try {
+      await showPlan(r.result);
+      setTop(true);
+      say('Plan added. Press "Set plan scale", then click two points whose real distance you know.');
+    } catch { say('That image could not be read. Use PNG or JPG.'); }
+  };
+  r.readAsDataURL(f);
+  e.target.value = '';
+};
+function remember() {
+  Object.assign(saved, layoutData(), { __plan: { ...planSet }, __lab: { ...labSet } });
+  try { localStorage.setItem('vrlab-layout3', JSON.stringify(saved)); } catch {}
+}
+
+function apply(c) {
+  const ctr = slotCentre(c.slot);
+  c.holder.position.set(ctr.x + c.t.ox, c.t.y, ctr.z + c.t.oz);
+  c.holder.rotation.y = THREE.MathUtils.degToRad(c.t.rot);
+  c.fix.scale.setScalar(c.t.scale);
+  c.fix.rotation.x = c.t.zup ? -Math.PI / 2 : 0;
+  // centre the model on its holder and rest its lowest point on the floor
+  c.fix.position.set(0, 0, 0);
+  c.holder.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(c.fix);
+  if (box.isEmpty()) return;
+  const mid = box.getCenter(new THREE.Vector3());
+  mid.y = box.min.y;
+  c.holder.worldToLocal(mid);
+  c.fix.position.copy(mid).negate();
+}
+
+function removeCell(c, forget = true) {
+  scene.remove(c.holder);
+  cells.splice(cells.indexOf(c), 1);
+  c.ui?.remove();
+  if (forget) store('readwrite', o => o.delete(c.slot));
+  relayout();
+}
+
+async function addCell(file, slot = slotIndex(file.name), bytes) {
+  bytes = bytes || await file.arrayBuffer();
+  const gltf = await loader.parseAsync(bytes.slice(0), '');
+  const old = cells.find(c => c.slot === slot);
+  if (old) removeCell(old, false);
+  const key = slotName(slot);
+  clearPreview(slot);
+  const holder = new THREE.Group(), fix = new THREE.Group();
+  fix.add(gltf.scene);
+  holder.add(fix);
+  scene.add(holder);
+
+  const size = new THREE.Box3().setFromObject(gltf.scene).getSize(new THREE.Vector3());
+  const t = saved[key] ? { ox: 0, oz: 0, ...saved[key] } : {
+    ox: 0, oz: 0, y: 0, rot: slot >= NCELLS && size.z > size.x ? 90 : 0, zup: false,
+    scale: Math.max(size.x, size.y, size.z) > 200 ? 0.001 : 1,   // looks like millimetres
+    fit: slot >= NCELLS                                             // fences are stretched to the width of the column
+  };
+  const mixer = new THREE.AnimationMixer(gltf.scene);
+  gltf.animations.forEach(a => mixer.clipAction(a).play());
+
+  const c = { name: key, file: file.name, slot, holder, fix, mixer, t, raw: size };
+  cells.push(c);
+  apply(c);
+  addControls(c);
+  relayout();
+  remember();
+  store('readwrite', o => o.put({ name: file.name, bytes }, slot));
+}
+
+// restore cells saved on this device
+(async () => {
+  for (let i = 0; i < SLOTS.length; i++) {
+    const r = await store('readonly', o => o.get(i));
+    if (r) try { await addCell({ name: r.name }, i, r.bytes); } catch (e) { console.error(e); }
+    const p = await store('readonly', o => o.get(100 + i));
+    if (p && !cells.some(c => c.slot === i)) try { await showPreview(i, p.name, p.dataUrl, false); } catch (e) { console.error(e); }
+  }
+})();
+
+function addControls(c) {
+  c.inputs = {};
+  const d = document.createElement('div');
+  d.className = 'cell';
+  const title = document.createElement('b');
+  title.textContent = c.name + ' — ' + c.file;
+  d.appendChild(title);
+  const field = (key, text, step) => {
+    const l = document.createElement('label');
+    l.textContent = text + ' ';
+    const i = document.createElement('input');
+    i.type = key === 'zup' ? 'checkbox' : 'number';
+    i.step = step;
+    if (key === 'zup') { i.checked = c.t.zup; i.style.width = 'auto'; } else i.value = c.t[key];
+    i.oninput = () => {
+      const v = key === 'zup' ? i.checked : parseFloat(i.value);
+      if (Number.isNaN(v) || (key === 'scale' && v <= 0)) return;
+      c.t[key] = v;
+      if (key === 'scale') c.t.fit = false;
+      if (['rot', 'scale', 'zup'].includes(key)) relayout(); else apply(c);
+      remember();
+    };
+    l.appendChild(i);
+    d.appendChild(l);
+    c.inputs[key] = i;
+  };
+  field('ox', 'Left/right from centre (m)', 0.1);
+  field('oz', 'Front/back from centre (m)', 0.1);
+  field('y', 'Height (m)', 0.05);
+  field('rot', 'Turn (°)', 5);
+  field('scale', 'Scale', 0.001);
+  field('zup', 'Model is lying down', 1);
+  const del = document.createElement('button');
+  del.textContent = 'Remove';
+  del.onclick = () => removeCell(c);
+  d.appendChild(del);
+  c.ui = d;
+  $('cells').appendChild(d);
+}
+
+async function readRspag(file) {
+  // a Pack & Go file is a zip, and the station inside it (.rsstn) is another zip
+  const info = { name: file.name.replace(/\.rspag$/i, ''), glb: null, preview: null, streams: 0 };
+  const scan = async zip => {
+    for (const [path, e] of Object.entries(zip.files)) {
+      if (e.dir) continue;
+      if (!info.glb && /\.glb$/i.test(path)) info.glb = { name: path.split('/').pop(), bytes: await e.async('arraybuffer') };
+      else if (!info.preview && /preview\.png$/i.test(path)) info.preview = 'data:image/png;base64,' + await e.async('base64');
+      else if (/\.gfx$/i.test(path)) info.streams++;
+    }
+  };
+  const outer = await JSZip.loadAsync(file);
+  await scan(outer);
+  for (const [path, e] of Object.entries(outer.files))
+    if (!e.dir && /\.rsstn$/i.test(path)) {
+      try { await scan(await JSZip.loadAsync(await e.async('arraybuffer'))); } catch (err) { console.error(err); }
+    }
+  return info;
+}
+
+function clearPreview(slot) {
+  if (!previews[slot]) return;
+  scene.remove(previews[slot]);
+  delete previews[slot];
+  store('readwrite', o => o.delete(100 + slot));
+}
+function placePreviews() {
+  for (const [i, g] of Object.entries(previews)) { const c = slotCentre(+i); g.position.set(c.x, 0, c.z); }
+  refreshSlots();
+}
+async function showPreview(slot, name, dataUrl, keep = true) {
+  clearPreview(slot);
+  const tex = await new THREE.TextureLoader().loadAsync(dataUrl);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const h = 1.8, w = h * tex.image.width / tex.image.height;
+  const g = new THREE.Group();
+  const board = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide }));
+  board.position.y = h / 2 + 0.4;
+  g.add(board);
+  const tag = slotName(slot) + ': ' + name + '.rspag (preview picture only)';
+  const cv = document.createElement('canvas'), cx = cv.getContext('2d');
+  cx.font = 'bold 40px system-ui, sans-serif';
+  cv.width = Math.ceil(cx.measureText(tag).width) + 30; cv.height = 70;
+  cx.fillStyle = '#11151b'; cx.fillRect(0, 0, cv.width, cv.height);
+  cx.fillStyle = '#ffcf66'; cx.font = 'bold 40px system-ui, sans-serif'; cx.textBaseline = 'middle'; cx.fillText(tag, 15, 37);
+  const lt = new THREE.CanvasTexture(cv); lt.colorSpace = THREE.SRGBColorSpace;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: lt }));
+  sp.scale.set(0.3 * cv.width / cv.height, 0.3, 1);
+  sp.position.y = h + 0.75;
+  g.add(sp);
+  previews[slot] = g;
+  scene.add(g);
+  placePreviews();
+  if (keep) store('readwrite', o => o.put({ name, dataUrl }, 100 + slot));
+}
+
+async function uploadTo(f, slot) {
+  say('Loading ' + f.name + '…');
+  try {
+    if (/\.rspag$/i.test(f.name)) {
+      const info = await readRspag(f);
+      if (info.glb) {
+        await addCell({ name: info.glb.name }, slot, info.glb.bytes);
+        return say(f.name + ': found a 3D model inside and placed it in ' + slotName(slot) + '.');
+      }
+      if (info.preview) await showPreview(slot, info.name, info.preview);
+      return say(f.name + ' was opened: it holds the station' + (info.streams ? ' (' + info.streams + ' parts)' : '') +
+        ', but RobotStudio keeps its 3D shapes in a private format that a web page cannot draw. ' +
+        (info.preview ? 'Its preview picture is shown in ' + slotName(slot) + '. ' : '') +
+        'To see the real 3D model and its motion, open it in RobotStudio, use File > Share > Export Viewer, and upload that .glb to the same space.');
+    }
+    await addCell(f, slot);
+    say(f.name + ' placed in ' + slotName(slot) + '.');
+  } catch (err) { console.error(err); say(f.name + ' could not be read (' + err.message + ')'); }
+}
+
+$('files').onchange = async e => {
+  for (const f of [...e.target.files]) await uploadTo(f, slotIndex(f.name));
+  e.target.value = '';
+};
+
+let pickSlot = 0;
+$('slotfile').onchange = e => { if (e.target.files[0]) uploadTo(e.target.files[0], pickSlot); e.target.value = ''; };
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault();
+  const f = e.dataTransfer.files[0];
+  if (!f) return;
+  const i = top ? slotAt(floorPoint(e)) : -1;
+  uploadTo(f, i >= 0 ? i : slotIndex(f.name));
+});
+
+$('play').onclick = () => setPlaying(!playing);
+$('restart').onclick = restartSim;
+$('speed').onchange = e => setSpeed(+e.target.value);
+$('visitor').onclick = () => setVisitor(!visitor);
+
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ ...layoutData(), __lab: { ...labSet }, __plan: { ...planSet, image: planImage } })], { type: 'application/json' }));
+  a.download = 'lab-layout.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+$('layout').onchange = async e => {
+  try {
+    const data = JSON.parse(await e.target.files[0].text());
+    const { image, ...settings } = data.__plan || {};
+    Object.assign(planSet, settings);
+    data.__plan = settings;
+    if (data.__lab) { Object.assign(labSet, data.__lab); syncLabUI(); }
+    Object.assign(saved, data);
+    if (image) await showPlan(image); else applyPlan();
+    for (const c of cells) if (data[c.name]) {
+      c.t = { ox: 0, oz: 0, ...data[c.name] };
+      apply(c);
+      c.ui.remove();
+      addControls(c);
+    }
+    relayout();
+    say('Layout loaded.');
+  } catch { say('That layout file could not be read.'); }
+  e.target.value = '';
+};
+
+// ---------- top view: drag cells onto the plan ----------
+const topCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 1000);
+topCam.position.set(0, 200, 0);
+topCam.up.set(0, 0, -1);
+topCam.lookAt(0, 0, 0);
+let top = false, span = 14, drag = null, picks = null;
+
+function frameTop() {
+  const a = innerWidth / innerHeight;
+  Object.assign(topCam, { left: -span * a / 2, right: span * a / 2, top: span / 2, bottom: -span / 2 });
+  topCam.updateProjectionMatrix();
+}
+function setTop(on) {
+  top = on;
+  $('top').textContent = on ? 'Walk view' : 'Top view';
+  if (!on) picks = null;
+  frameTop();
+}
+function fitTop() {
+  const panel = innerWidth > 700 ? 330 : 0;
+  const w = (X(BOX.x1) - X(BOX.x0)) * 1.08, h = (Z(BOX.y1) - Z(BOX.y0)) * 1.08;
+  span = Math.max(h, w * innerHeight / (innerWidth - panel));
+  topCam.position.set(-panel / 2 * span / innerHeight, 200, 0);
+  frameTop();
+}
+function standAtEntrance() {
+  rig.position.set(X(178), 0, Z(765));
+  rig.rotation.set(0, 0, 0);
+}
+standAtEntrance();
+fitTop();
+setTop(true);
+$('top').onclick = () => setTop(!top);
+$('scalebtn').onclick = () => {
+  if (!plan) return say('Upload a 2D plan first.');
+  setTop(true);
+  picks = [];
+  say('Click the first point on the plan.');
+};
+
+function floorPoint(e) {
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), topCam);
+  return ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
+}
+
+const el = renderer.domElement;
+el.addEventListener('pointerdown', e => {
+  if (!top) return;
+  el.setPointerCapture(e.pointerId);
+  const p = floorPoint(e);
+  if (picks) {
+    picks.push(p);
+    if (picks.length < 2) return say('Click the second point.');
+    const real = parseFloat(prompt('Real distance between the two points, in metres:'));
+    const measured = picks[0].distanceTo(picks[1]);
+    if (real > 0 && measured > 0) {
+      planSet.w *= real / measured;
+      applyPlan();
+      remember();
+      span = Math.max(span, planSet.w);
+      frameTop();
+      say('Scale set. Now drag each cell onto its marking.');
+    } else say('Scale not changed.');
+    picks = null;
+    return;
+  }
+  const hit = ray.intersectObjects(cells.map(c => c.holder), true)[0];
+  const cell = hit && cells.find(c => { let o = hit.object; while (o && o !== c.holder) o = o.parent; return o; });
+  drag = { cell, start: p, from: cell ? { ox: cell.t.ox, oz: cell.t.oz } : null, sx: e.clientX, sy: e.clientY };
+});
+el.addEventListener('pointermove', e => {
+  if (!top || !drag) return;
+  const move = floorPoint(e).sub(drag.start);
+  if (drag.cell) {
+    const t = drag.cell.t;
+    t.ox = +(drag.from.ox + move.x).toFixed(2);
+    t.oz = +(drag.from.oz + move.z).toFixed(2);
+    apply(drag.cell);
+    drag.cell.inputs.ox.value = t.ox;
+    drag.cell.inputs.oz.value = t.oz;
+  } else topCam.position.sub(move);  // pan
+});
+for (const type of ['pointerup', 'pointercancel']) el.addEventListener(type, e => {
+  if (drag?.cell) remember();
+  if (type === 'pointerup' && drag && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < 5) {
+    const i = slotAt(floorPoint(e));
+    if (i >= 0) { pickSlot = i; $('slotfile').click(); }   // a plain click on a space uploads into it
+  }
+  drag = null;
+});
+el.addEventListener('wheel', e => {
+  if (!top) return;
+  span = THREE.MathUtils.clamp(span * Math.exp(e.deltaY * 0.001), 2, 200);
+  frameTop();
+});
+renderer.xr.addEventListener('sessionstart', () => setTop(false));
+
+// ---------- VR movement ----------
+const ray = new THREE.Raycaster();
+const marker = new THREE.Mesh(new THREE.RingGeometry(0.18, 0.25, 32), new THREE.MeshBasicMaterial({ color: 0x33ff99 }));
+marker.rotation.x = -Math.PI / 2;
+marker.visible = false;
+scene.add(marker);
+
+let aiming = null;
+let speed = 1;
+
+// wrist menu, drawn on a canvas and carried on the left controller
+const MW = 512, MH = 320;
+const menuCv = Object.assign(document.createElement('canvas'), { width: MW, height: MH });
+const menuTex = new THREE.CanvasTexture(menuCv);
+menuTex.colorSpace = THREE.SRGBColorSpace;
+const menu = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.2),
+  new THREE.MeshBasicMaterial({ map: menuTex, side: THREE.DoubleSide }));
+menu.rotation.x = -Math.PI / 3;
+menu.position.set(0, 0.07, -0.04);
+menu.visible = false;
+const BTN = [
+  { x: 16, y: 16, w: 232, h: 110, text: () => playing ? 'Pause' : 'Play', run: () => setPlaying(!playing) },
+  { x: 264, y: 16, w: 232, h: 110, text: () => 'Restart', run: () => restartSim() },
+  { x: 16, y: 142, w: 112, h: 100, text: () => '−', run: () => setSpeed(speed / 2) },
+  { x: 384, y: 142, w: 112, h: 100, text: () => '+', run: () => setSpeed(speed * 2) },
+];
+function drawMenu() {
+  const g = menuCv.getContext('2d');
+  g.fillStyle = '#11151b';
+  g.fillRect(0, 0, MW, MH);
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  for (const b of BTN) {
+    g.fillStyle = '#2f6fed';
+    g.fillRect(b.x, b.y, b.w, b.h);
+    g.fillStyle = '#fff';
+    g.font = 'bold 56px system-ui, sans-serif';
+    g.fillText(b.text(), b.x + b.w / 2, b.y + b.h / 2);
+  }
+  g.fillStyle = '#fff';
+  g.font = 'bold 56px system-ui, sans-serif';
+  g.fillText(speed + '×', 256, 192);
+  g.fillStyle = '#aab4c0';
+  g.font = '30px system-ui, sans-serif';
+  g.fillText(playing ? 'Simulation running' : 'Simulation paused', 256, 285);
+  menuTex.needsUpdate = true;
+}
+function setPlaying(v) {
+  playing = v;
+  $('play').textContent = playing ? 'Pause simulation' : 'Play simulation';
+  drawMenu();
+}
+function setSpeed(v) {
+  speed = THREE.MathUtils.clamp(v, 0.25, 4);
+  $('speed').value = speed;
+  drawMenu();
+}
+function restartSim() {
+  cells.forEach(c => c.mixer.setTime(0));
+  setPlaying(true);
+}
+function menuButton(ctl) {
+  if (!menu.visible) return null;
+  menu.updateMatrixWorld(true);
+  ray.set(ctl.getWorldPosition(new THREE.Vector3()),
+    new THREE.Vector3(0, 0, -1).applyQuaternion(ctl.getWorldQuaternion(new THREE.Quaternion())));
+  const hit = ray.intersectObject(menu)[0];
+  if (!hit) return null;
+  const x = hit.uv.x * MW, y = (1 - hit.uv.y) * MH;
+  return BTN.find(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || {};
+}
+
+for (let i = 0; i < 2; i++) {
+  const ctl = renderer.xr.getController(i);
+  ctl.add(new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -3)]),
+    new THREE.LineBasicMaterial({ color: 0x33ff99 })));
+  ctl.addEventListener('connected', e => {
+    if (e.data.handedness === 'left' || !menu.parent) ctl.add(menu);   // the menu follows the left hand
+  });
+  ctl.addEventListener('selectstart', () => {
+    const b = menuButton(ctl);
+    if (b) { b.run?.(); return; }          // pressed the menu: no teleport
+    aiming = ctl;
+  });
+  ctl.addEventListener('selectend', () => {
+    if (aiming === ctl && marker.visible) {
+      const head = camera.getWorldPosition(new THREE.Vector3());
+      rig.position.x += marker.position.x - head.x;
+      rig.position.z += marker.position.z - head.z;
+    }
+    if (aiming === ctl) aiming = null;
+    marker.visible = false;
+  });
+  rig.add(ctl);
+}
+drawMenu();
+
+const UP = new THREE.Vector3(0, 1, 0);
+function walk(strafe, forward, dt) {
+  const dir = camera.getWorldDirection(new THREE.Vector3());
+  dir.y = 0;
+  dir.normalize();
+  const right = new THREE.Vector3().crossVectors(dir, UP);
+  rig.position.addScaledVector(dir, forward * 1.6 * dt).addScaledVector(right, strafe * 1.6 * dt);
+}
+
+function snapTurn(angle) {
+  const head = camera.getWorldPosition(new THREE.Vector3());
+  rig.position.sub(head).applyAxisAngle(UP, angle).add(head);
+  rig.rotation.y += angle;
+}
+
+let canTurn = true, prevAB = [false, false];
+function vrInput(dt) {
+  for (const src of renderer.xr.getSession().inputSources) {
+    const a = src.gamepad?.axes;
+    if (src.handedness === 'right' && src.gamepad) {
+      const now = [4, 5].map(i => !!src.gamepad.buttons[i]?.pressed);
+      if (now[0] && !prevAB[0]) setPlaying(!playing);
+      if (now[1] && !prevAB[1]) restartSim();
+      prevAB = now;
+    }
+    if (!a || a.length < 4) continue;
+    if (src.handedness === 'left') {
+      if (Math.hypot(a[2], a[3]) > 0.15) walk(a[2], -a[3], dt);
+    } else if (src.handedness === 'right') {
+      if (canTurn && Math.abs(a[2]) > 0.7) { snapTurn(-Math.sign(a[2]) * Math.PI / 6); canTurn = false; }
+      if (Math.abs(a[2]) < 0.3) canTurn = true;
+    }
+  }
+  marker.visible = false;
+  if (aiming) {
+    const origin = aiming.getWorldPosition(new THREE.Vector3());
+    const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(aiming.getWorldQuaternion(new THREE.Quaternion()));
+    ray.set(origin, dir);
+    const hit = ray.intersectObject(floor)[0];
+    if (hit) { marker.position.copy(hit.point); marker.position.y = 0.02; marker.visible = true; }
+  }
+}
+
+// ---------- desktop preview ----------
+const keys = new Set();
+addEventListener('keydown', e => {
+  const tag = e.target.tagName;
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) return;   // typing in a box
+  if (e.code === 'Space') { if (tag !== 'BUTTON') { e.preventDefault(); setPlaying(!playing); } return; }
+  keys.add(e.code);
+});
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+renderer.domElement.addEventListener('pointermove', e => {
+  if (top || !e.buttons || renderer.xr.isPresenting) return;
+  camera.rotation.y -= e.movementX * 0.004;
+  camera.rotation.x = THREE.MathUtils.clamp(camera.rotation.x - e.movementY * 0.004, -1.4, 1.4);
+});
+addEventListener('resize', () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  frameTop();
+});
+
+function setVisitor(on) {
+  visitor = on;
+  $('edit').hidden = on;
+  $('visitor').textContent = on ? 'Exit walk-only mode' : 'Walk-only mode';
+  if (on) { setTop(false); standAtEntrance(); }
+  if (plan) plan.visible = !on;
+  refreshSlots();
+  try { localStorage.setItem('vrlab-visitor', on ? '1' : ''); } catch {}
+}
+let startVisitor = new URLSearchParams(location.search).has('walk');
+try { startVisitor ||= !!localStorage.getItem('vrlab-visitor'); } catch {}
+if (startVisitor) setVisitor(true);
+
+applyPlan();
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (playing) cells.forEach(c => { c.mixer.timeScale = speed; c.mixer.update(dt); });
+  menu.visible = renderer.xr.isPresenting;
+  if (renderer.xr.isPresenting) vrInput(dt);
+  else if (!top) walk(keys.has('KeyD') - keys.has('KeyA'), keys.has('KeyW') - keys.has('KeyS'), dt);
+  renderer.render(scene, top && !renderer.xr.isPresenting ? topCam : camera);
+});
+</script>
+</body>
+</html>
