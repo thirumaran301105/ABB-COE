@@ -5,7 +5,10 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Virtual Robot Lab</title>
 <style>
-  html,body{margin:0;height:100%;overflow:hidden;font:14px system-ui,sans-serif;background:#1b2027;color:#eee}
+  :root{--bg:#1b2027;--fg:#eee}
+  @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#1b2027;--fg:#eee}}
+  :root[data-theme="dark"]{--bg:#1b2027;--fg:#eee}
+  html,body{margin:0;height:100%;overflow:hidden;font:14px system-ui,sans-serif;background:var(--bg);color:var(--fg)}
   canvas{display:block;touch-action:none}
   #panel{position:fixed;top:12px;left:12px;width:300px;max-height:calc(100% - 100px);overflow:auto;background:#11151bee;border-radius:10px;padding:14px;box-sizing:border-box}
   h1{font-size:17px;margin:0 0 8px}
@@ -40,6 +43,7 @@
   <div id="edit">
     <p><b>Click a yellow cell space</b> to upload that cell (<b>.rspag</b> or <b>.glb</b>). <b>Click an orange strip between two cells</b> to upload a fence there. You can also drop a file on a space. The spaces and everything beside them grow to fit each cell. The outer walls beside the cells are glass.</p>
     <label>Lab width, left to right (m) <input id="labw" type="number" min="5" step="0.5" style="width:64px;background:#222933;color:#eee;border:1px solid #444;border-radius:4px;padding:3px"></label><br>
+    <label>Ceiling height (m) <input id="ceilh" type="number" min="2.4" max="8" step="0.1" style="width:56px;background:#222933;color:#eee;border:1px solid #444;border-radius:4px;padding:3px"></label><br>
     <label>Clearance around each cell (m) <input id="clear" type="number" min="0" max="5" step="0.25" style="width:56px;background:#222933;color:#eee;border:1px solid #444;border-radius:4px;padding:3px"></label><br>
     <input id="slotfile" type="file" accept=".glb,.rspag" hidden>
     <label class="file">Upload several<input id="files" type="file" multiple accept=".glb,.rspag"></label>
@@ -65,6 +69,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const $ = id => document.getElementById(id);
 const say = t => $('msg').textContent = t;
@@ -109,9 +114,9 @@ const layoutData = () => Object.fromEntries(cells.map(c => [c.name, c.t]));
 // ---------- the lab, traced from the layout drawing ----------
 // Positions are in the drawing's own units (x 10-717, y 17-783). The real size comes from the lab-width
 // box, and the cell columns stretch to fit whatever cells are imported.
-const WALL_H = 3;
+let WALL_H = 3;
 const BOX = { x0: 10, x1: 717, y0: 17, y1: 783 };
-const labSet = { w: 30, clear: 1, ...saved.__lab };
+const labSet = { w: 30, clear: 1, h: 3.2, ...saved.__lab };
 let visitor = false;
 const lab = new THREE.Group();
 const slotMarks = [];
@@ -231,11 +236,253 @@ function shutter(across, fixed, c, w) {   // a roller shutter, rolled up: housin
   labelAt('Shutter', across ? x : x + 0.9, across ? z + 0.9 : z, 2.9);
 }
 
+// ---------- finishes, furniture and ceiling ----------
+// Everything below is built from merged boxes (one draw call per colour) so it stays light enough for a headset.
+const matCache = new Map();
+function stdMat(color, basic) {
+  const k = color + (basic ? 'b' : 's');
+  if (!matCache.has(k)) matCache.set(k, basic ? new THREE.MeshBasicMaterial({ color })
+    : new THREE.MeshStandardMaterial({ color, roughness: 0.85 }));
+  return matCache.get(k);
+}
+let B = new Map();
+function bx(w, h, d, x, y, z, color, rot = 0, basic = false) {
+  const g = new THREE.BoxGeometry(w, h, d);
+  if (rot) g.rotateY(rot);
+  g.translate(x, y, z);
+  const k = color + (basic ? 'b' : 's');
+  if (!B.has(k)) B.set(k, { color, basic, list: [] });
+  B.get(k).list.push(g);
+}
+function flush(parent) {
+  for (const { color, basic, list } of B.values()) {
+    const geo = mergeGeometries(list);
+    list.forEach(g => g.dispose());
+    parent.add(new THREE.Mesh(geo, stdMat(color, basic)));
+  }
+  B = new Map();
+}
+
+const FLOORS = {
+  tile:      { tile: 0.6, draw: (g, n) => { g.fillStyle = '#c3c6ca'; g.fillRect(0, 0, n, n); g.strokeStyle = '#a2a7ad'; g.lineWidth = 4; g.strokeRect(0, 0, n, n); } },
+  epoxy:     { tile: 4, draw: (g, n) => { g.fillStyle = '#7d848c'; g.fillRect(0, 0, n, n); g.strokeStyle = '#6f767e'; g.lineWidth = 3; g.strokeRect(0, 0, n, n); } },
+  wood:      { tile: 1.2, draw: (g, n) => {
+    g.fillStyle = '#b68d63'; g.fillRect(0, 0, n, n); g.strokeStyle = '#8d6a46'; g.lineWidth = 2;
+    for (let i = 0; i < 4; i++) { g.strokeRect(0, i * n / 4, n, n / 4); g.beginPath(); g.moveTo((i % 2 ? 0.3 : 0.7) * n, i * n / 4); g.lineTo((i % 2 ? 0.3 : 0.7) * n, (i + 1) * n / 4); g.stroke(); } } },
+  carpet:    { tile: 2, draw: (g, n) => { g.fillStyle = '#58657b'; g.fillRect(0, 0, n, n);
+    for (let i = 0; i < 500; i++) { g.fillStyle = i % 2 ? '#4d5a70' : '#657289'; g.fillRect(Math.random() * n, Math.random() * n, 2, 2); } } },
+  concrete:  { tile: 2.5, draw: (g, n) => { g.fillStyle = '#9b9b96'; g.fillRect(0, 0, n, n);
+    for (let i = 0; i < 600; i++) { g.fillStyle = i % 2 ? '#8c8c88' : '#a8a8a3'; g.fillRect(Math.random() * n, Math.random() * n, 2, 2); }
+    g.strokeStyle = '#818180'; g.lineWidth = 3; g.strokeRect(0, 0, n, n); } },
+  whitetile: { tile: 0.3, draw: (g, n) => { g.fillStyle = '#eceef0'; g.fillRect(0, 0, n, n); g.strokeStyle = '#c7ccd0'; g.lineWidth = 4; g.strokeRect(0, 0, n, n); } },
+  stone:     { tile: 0.8, draw: (g, n) => { g.fillStyle = '#aaa195'; g.fillRect(0, 0, n, n); g.strokeStyle = '#8b8378'; g.lineWidth = 4; g.strokeRect(0, 0, n, n); } },
+};
+const floorMats = {};
+function floorMat(type) {
+  if (!floorMats[type]) {
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 128;
+    FLOORS[type].draw(cv.getContext('2d'), 128);
+    const t = new THREE.CanvasTexture(cv);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    floorMats[type] = new THREE.MeshStandardMaterial({ map: t, roughness: 0.75 });
+    floorMats[type].userData.keep = true;
+  }
+  return floorMats[type];
+}
+function floorSlab(x1, y1, x2, y2, type, y = 0.002) {
+  const a = X(x1), b = X(x2), c = Z(y1), d = Z(y2), size = FLOORS[type].tile;
+  const geo = new THREE.PlaneGeometry(b - a, d - c), uv = geo.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * (b - a) / size, uv.getY(i) * (d - c) / size);
+  const m = new THREE.Mesh(geo, floorMat(type));
+  m.rotation.x = -Math.PI / 2;
+  m.position.set((a + b) / 2, y, (c + d) / 2);
+  lab.add(m);
+}
+// what each area is floored with, in drawing units
+const FLOORLIST = [
+  ...PATHS.map(p => [...p, 'tile']),
+  [10, 17, 148, 580, 'epoxy'], [588, 150, 717, 432, 'epoxy'], [406, 62, 527, 253, 'epoxy'],
+  [208, 62, 406, 253, 'wood'], [208, 311, 364, 463, 'wood'], [364, 311, 525, 463, 'carpet'], [208, 463, 525, 580, 'wood'],
+  [525, 432, 717, 580, 'concrete'], [588, 62, 717, 150, 'whitetile'], [10, 580, 235, 783, 'stone'],
+];
+
+// ---- furniture ----
+const FACE = { N: [0, -1], S: [0, 1], E: [1, 0], W: [-1, 0] };
+function desk(x, z, w = 1.4, d = 0.7, alongX = true) {
+  const [sx, sz] = alongX ? [w, d] : [d, w];
+  bx(sx, 0.04, sz, x, 0.74, z, 0xc9b89a);
+  for (const a of [-1, 1]) for (const b of [-1, 1]) bx(0.05, 0.72, 0.05, x + a * (sx / 2 - 0.05), 0.36, z + b * (sz / 2 - 0.05), 0x3a3f45);
+}
+function chair(x, z, face) {
+  const [dx, dz] = FACE[face];
+  bx(0.45, 0.05, 0.45, x, 0.46, z, 0x2c3e50);
+  bx(0.06, 0.44, 0.06, x, 0.22, z, 0x222222);
+  bx(0.5, 0.03, 0.5, x, 0.03, z, 0x222222);
+  if (dz) bx(0.45, 0.5, 0.05, x, 0.74, z - dz * 0.22, 0x2c3e50); else bx(0.05, 0.5, 0.45, x - dx * 0.22, 0.74, z, 0x2c3e50);
+}
+function monitor(x, z, face) {
+  const [, dz] = FACE[face];
+  bx(0.22, 0.01, 0.16, x, 0.765, z, 0x222222);
+  bx(0.05, 0.2, 0.05, x, 0.86, z, 0x222222);
+  if (dz) bx(0.56, 0.33, 0.03, x, 1.02, z, 0x1c2a3a, 0, true); else bx(0.03, 0.33, 0.56, x, 1.02, z, 0x1c2a3a, 0, true);
+}
+function workstation(x, z, face) {   // desk, monitor and chair; the person faces `face`
+  const [dx, dz] = FACE[face];
+  desk(x, z, 1.4, 0.7, !!dz);
+  monitor(x + dx * 0.1, z + dz * 0.1, face === 'N' ? 'S' : face === 'S' ? 'N' : face === 'E' ? 'W' : 'E');
+  chair(x - dx * 0.9, z - dz * 0.9, face);
+}
+function rack(x0, z0, len, alongX, rnd) {
+  const put = (u, v, w, h, d, y, color) => alongX ? bx(w, h, d, x0 + u, y, z0 + v, color) : bx(d, h, w, x0 + v, y, z0 + u, color);
+  for (let u = 0; u <= len + 0.01; u += 1.5) for (const v of [-0.3, 0.3]) put(u, v, 0.05, 2.4, 0.05, 1.2, 0x2f5f9c);
+  [0.12, 0.82, 1.52, 2.22].forEach(y => {
+    put(len / 2, 0, len, 0.04, 0.62, y, 0x7d8791);
+    for (let u = 0.3; u < len - 0.3; u += 0.55) if (rnd() > 0.15) {
+      const h = 0.25 + rnd() * 0.3, c = [0xb08850, 0xa07a45, 0xc39a5f, 0xcdb07d, 0x8f6b3f, 0x2f5fa8][Math.floor(rnd() * 6)];
+      put(u, 0, 0.42 + rnd() * 0.08, h, 0.4 + rnd() * 0.1, y + 0.02 + h / 2, c);
+    }
+  });
+}
+const RM = (x1, y1, x2, y2) => ({ x1: X(x1) + 0.2, z1: Z(y1) + 0.2, x2: X(x2) - 0.2, z2: Z(y2) - 0.2 });
+
+function furnish() {
+  let seed = 7;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+  { // training room: whiteboard on the north wall, rows of desks facing it
+    const r = RM(212, 64, 406, 250), W = r.x2 - r.x1, D = r.z2 - r.z1, cx = (r.x1 + r.x2) / 2;
+    bx(3.4, 1.3, 0.03, cx, 1.6, r.z1 - 0.12, 0x555a60);
+    bx(3.3, 1.2, 0.03, cx, 1.6, r.z1 - 0.1, 0xf7f7f5);
+    desk(cx + 2.4, r.z1 + 1.0, 1.6, 0.7);
+    const rows = Math.max(1, Math.floor((D - 3.2) / 1.7)), cols = Math.max(1, Math.floor((W - 2.4) / 1.75));
+    for (let i = 0; i < rows; i++) for (let j = 0; j < cols; j++) {
+      const x = r.x1 + 1.2 + 0.88 + j * 1.75, z = r.z1 + 2.6 + i * 1.7;
+      desk(x, z, 1.5, 0.65);
+      chair(x, z + 0.75, 'N');
+    }
+  }
+  { // simulation room: workstations on the west wall, a project table, a wall screen
+    const r = RM(208, 311, 364, 463), cx = (r.x1 + r.x2) / 2, cz = (r.z1 + r.z2) / 2;
+    for (let i = 0; i < 3; i++) workstation(r.x1 + 0.5, r.z1 + 1.6 + i * 1.6, 'E');
+    bx(2.4, 0.05, 1.1, cx + 0.6, 0.75, cz + 0.8, 0xc9b89a);
+    for (const a of [-1, 1]) for (const b of [-1, 1]) bx(0.06, 0.73, 0.06, cx + 0.6 + a * 1.1, 0.37, cz + 0.8 + b * 0.45, 0x3a3f45);
+    for (const a of [-0.7, 0.7]) { chair(cx + 0.6 + a, cz + 0.8 - 0.9, 'S'); chair(cx + 0.6 + a, cz + 0.8 + 0.9, 'N'); }
+    bx(2.2, 1.2, 0.05, cx + 0.6, 1.6, r.z2 + 0.1, 0x1d3b5c, 0, true);
+  }
+  { // AR / VR space: a play area ring on the floor, headset table, benches, wall screen
+    const r = RM(364, 311, 525, 463), cx = (r.x1 + r.x2) / 2, cz = (r.z1 + r.z2) / 2;
+    const R = Math.min(r.x2 - r.x1, r.z2 - r.z1) / 2 - 0.9;
+    const ring = new THREE.Mesh(new THREE.RingGeometry(R - 0.07, R, 64), new THREE.MeshBasicMaterial({ color: 0x33ff99 }));
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(cx, 0.014, cz + 0.3);
+    lab.add(ring);
+    desk(r.x2 - 1.4, r.z1 + 0.55, 1.6, 0.6);
+    for (let i = 0; i < 3; i++) bx(0.2, 0.12, 0.17, r.x2 - 1.9 + i * 0.5, 0.82, r.z1 + 0.55, 0x222222);
+    bx(2.0, 0.45, 0.4, cx, 0.225, r.z2 - 0.3, 0x3a4350);
+    bx(0.05, 1.0, 1.8, r.x2 + 0.12, 1.7, cz, 0x1d3b5c, 0, true);
+  }
+  { // ABB office: a row of workstations along the north wall, a meeting table, filing cabinets
+    const r = RM(208, 463, 525, 580), W = r.x2 - r.x1, cz = (r.z1 + r.z2) / 2;
+    const n = Math.max(1, Math.floor((W - 3.2) / 2.3));
+    for (let i = 0; i < n; i++) workstation(r.x1 + 2.2 + i * 2.3, r.z1 + 0.45, 'S');
+    bx(2.4, 0.05, 1.1, r.x1 + 4.5, 0.75, cz + 0.9, 0xc9b89a);
+    for (const a of [-1, 1]) for (const b of [-1, 1]) bx(0.06, 0.73, 0.06, r.x1 + 4.5 + a * 1.1, 0.37, cz + 0.9 + b * 0.45, 0x3a3f45);
+    for (const a of [-0.7, 0.7]) { chair(r.x1 + 4.5 + a, cz + 0.9 - 0.9, 'S'); chair(r.x1 + 4.5 + a, cz + 0.9 + 0.9, 'N'); }
+    for (let i = 0; i < 5; i++) bx(0.5, 1.3, 0.6, r.x2 - 0.5 - i * 0.55, 0.65, r.z2 - 0.35, 0x8d949b);
+  }
+  { // store room: steel racks with cartons and crates
+    const r = RM(525, 432, 717, 580), W = r.x2 - r.x1, D = r.z2 - r.z1;
+    rack(r.x1 + 0.3, r.z2 - 0.4, W - 0.6, true, rnd);
+    rack(r.x2 - 0.4, r.z1 + 1.3, D - 1.9, false, rnd);
+    rack(r.x1 + 2.2, r.z1 + D / 2, Math.max(1.5, W - 5), true, rnd);
+  }
+  { // pantry: counter with sink and cupboards, fridge, a small table
+    const r = RM(588, 62, 717, 150), W = r.x2 - r.x1, cx = (r.x1 + r.x2) / 2;
+    const len = W - 1.4, cxm = r.x1 + 0.7 + len / 2;
+    bx(len, 0.88, 0.6, cxm, 0.44, r.z1 + 0.3, 0xd8d2c6);
+    bx(len, 0.04, 0.62, cxm, 0.9, r.z1 + 0.31, 0x4a4f55);
+    bx(0.5, 0.02, 0.4, cxm, 0.915, r.z1 + 0.3, 0x9aa4ad);
+    bx(len, 0.7, 0.35, cxm, 1.8, r.z1 + 0.18, 0xd8d2c6);
+    bx(0.7, 1.8, 0.7, r.x2 - 0.4, 0.9, r.z1 + 0.4, 0xe9ecef);
+    desk(cx, (r.z1 + r.z2) / 2 + 0.6, 1.2, 0.8);
+    for (const a of [-0.8, 0.8]) bx(0.3, 0.45, 0.3, cx + a, 0.225, (r.z1 + r.z2) / 2 + 0.6, 0x3a4350);
+  }
+  { // inspection area: steel tables with lamps and surface plates, a trolley
+    const r = RM(406, 62, 527, 253), cx = (r.x1 + r.x2) / 2;
+    [r.z1 + 2.4, r.z1 + 5.2].forEach(z => {
+      bx(2.2, 0.05, 1.0, cx, 0.9, z, 0xa9b0b7);
+      for (const a of [-1, 1]) for (const b of [-1, 1]) bx(0.06, 0.88, 0.06, cx + a * 1.0, 0.44, z + b * 0.43, 0x59636e);
+      bx(0.8, 0.1, 0.6, cx - 0.3, 0.98, z, 0x2d2f33);
+      bx(0.04, 0.6, 0.04, cx + 0.8, 1.25, z - 0.3, 0x333333);
+      bx(0.4, 0.05, 0.2, cx + 0.8, 1.56, z - 0.2, 0xfff3c0, 0, true);
+      bx(0.3, 0.6, 0.3, cx, 0.3, z + 0.9, 0x3a4350);
+    });
+    bx(0.7, 0.8, 0.45, r.x2 - 0.5, 0.4, r.z2 - 0.6, 0xc4c8cc);
+    for (const [x, z, w, d] of [[cx, r.z1 + 0.04, r.x2 - r.x1, 0.08], [cx, r.z2 - 0.04, r.x2 - r.x1, 0.08], [r.x1 + 0.04, (r.z1 + r.z2) / 2, 0.08, r.z2 - r.z1], [r.x2 - 0.04, (r.z1 + r.z2) / 2, 0.08, r.z2 - r.z1]])
+      bx(w, 0.008, d, x, 0.012, z, 0xffc400);
+  }
+  { // entrance: reception desk, notice board, doormat, shoe rack, plants
+    const r = RM(10, 580, 235, 783), zc = (r.z1 + r.z2) / 2, doorX = X(110);
+    bx(0.7, 1.05, 3.2, r.x1 + 0.5, 0.525, zc - 1.0, 0x3a3f45);
+    bx(0.8, 0.05, 3.3, r.x1 + 0.5, 1.07, zc - 1.0, 0xc9b89a);
+    chair(r.x1 + 1.4, zc - 1.0, 'W');
+    bx(0.04, 1.2, 2.0, r.x1 - 0.1, 1.6, zc + 2.4, 0x8a6a4a);
+    bx(2.4, 0.015, 1.2, doorX, 0.012, r.z2 - 0.9, 0x2b2b2b);
+    bx(0.4, 0.8, 1.6, r.x2 - 0.2, 0.4, zc + 1.5, 0x8c6a4a);
+    bx(1.6, 0.45, 0.45, r.x2 - 0.4, 0.225, zc - 1.5, 0x3a4350);
+    for (const [x, z] of [[r.x2 - 0.4, r.z1 + 0.5], [r.x1 + 0.4, r.z2 - 0.4]]) {
+      bx(0.35, 0.4, 0.35, x, 0.2, z, 0x7a5c45);
+      bx(0.55, 0.7, 0.55, x, 0.75, z, 0x3f7d3a);
+    }
+  }
+  // fire extinguishers and exit signs
+  for (const [x, z] of [[X(208) - 0.14, Z(420)], [X(525) + 0.14, Z(380)], [X(148) + 0.14, Z(640)]]) {
+    bx(0.15, 0.4, 0.15, x, 1.0, z, 0xc8281e);
+    bx(0.18, 0.18, 0.02, x, 1.55, z, 0xc8281e, Math.PI / 2, true);
+  }
+  bx(0.5, 0.2, 0.05, X(178), 2.55, Z(17) + 0.12, 0x1f9d55, 0, true);
+  bx(0.5, 0.2, 0.05, X(110), 2.55, Z(783) - 0.12, 0x1f9d55, 0, true);
+}
+
+// hazard-striped border, controller cabinet and signal tower for one robot cell
+function cellExtras(i, xa, xb, za, zb) {
+  const ins = 0.1;
+  const dash = (x, z, alongX) => bx(alongX ? 0.3 : 0.08, 0.004, alongX ? 0.08 : 0.3, x, 0.011, z, 0x222222);
+  for (const z of [za + ins, zb - ins]) for (let x = xa + ins + 0.45; x < xb - ins - 0.15; x += 0.6) dash(x, z, true);
+  for (const x of [xa + ins, xb - ins]) for (let z = za + ins + 0.45; z < zb - ins - 0.15; z += 0.6) dash(x, z, false);
+  const x = i < 5 ? xb - 0.6 : xa + 0.6, z = za + 0.8;
+  bx(0.8, 1.9, 0.7, x, 0.95, z, 0x9aa1a9);
+  bx(0.84, 0.1, 0.74, x, 0.05, z, 0x222222);
+  bx(0.3, 0.5, 0.02, x + (i < 5 ? -0.41 : 0.41), 1.35, z, 0x1c2a3a, Math.PI / 2, true);
+  bx(0.05, 0.3, 0.05, x, 2.05, z, 0x333333);
+  [[0xd32f2f, 2.25], [0xffb300, 2.35], [0x2e9e48, 2.45]].forEach(([c, y]) => bx(0.12, 0.1, 0.12, x, y, z, c, 0, true));
+}
+
+let ceilGroup = null;
+function buildCeiling() {
+  ceilGroup = new THREE.Group();
+  lab.add(ceilGroup);
+  for (const [x1, y1, x2, y2] of [[10, 17, 717, 580], [10, 580, 235, 783]]) {
+    const a = X(x1), b = X(x2), c = Z(y1), d = Z(y2);
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(b - a, d - c), new THREE.MeshBasicMaterial({ color: 0xdcdcd8 }));
+    m.rotation.x = Math.PI / 2;
+    m.position.set((a + b) / 2, WALL_H, (c + d) / 2);
+    ceilGroup.add(m);
+    for (let x = a + 2; x < b - 1; x += 4) for (let z = c + 2; z < d - 1; z += 4)
+      bx(1.2, 0.04, 0.6, x, WALL_H - 0.03, z, 0xffffff, 0, true);
+  }
+  flush(ceilGroup);
+}
+
 function buildLab() {
-  lab.traverse(o => { o.geometry?.dispose(); o.material?.map?.dispose(); });
+  lab.traverse(o => { o.geometry?.dispose(); if (!o.material?.userData?.keep) o.material?.map?.dispose(); });
   lab.clear();
-  for (const [x1, y1, x2, y2] of PATHS)
-    slab(X(x2) - X(x1), 0.004, Z(y2) - Z(y1), (X(x1) + X(x2)) / 2, -0.001, (Z(y1) + Z(y2)) / 2, 0x8a9099);
+  WALL_H = labSet.h;
+  B = new Map();
+  for (const f of FLOORLIST) floorSlab(...f);
 
   for (const [x1, y1, x2, y2, doors = []] of WALLS) {
     const across = y1 === y2;
@@ -246,14 +493,23 @@ function buildLab() {
       if (b === b0) b += 0.06;
       slab(across ? b - a : 0.12, h, across ? 0.12 : b - a,
         across ? (a + b) / 2 : fixed, y, across ? fixed : (a + b) / 2, 0xe8e4da);
+      if (h === WALL_H) box2(b - a, 0.12, 0.16, (a + b) / 2, 0.06, 0, 0x6f7680);   // skirting, both sides
     };
+    const box2 = (len, h, th, along, y, off, color) => across
+      ? bx(len, h, th, along, y, fixed + off, color) : bx(th, h, len, fixed + off, y, along, color);
     let at = a0;
     for (const d of doors) {
       const [pos, w = 1.2, type] = Array.isArray(d) ? d : [d];
       const c = across ? X(pos) : Z(pos);
       piece(at, c - w / 2, WALL_H, WALL_H / 2);
       if (type === 'shutter') shutter(across, fixed, c, w);
-      else piece(c - w / 2, c + w / 2, WALL_H - 2.2, 2.2 + (WALL_H - 2.2) / 2);   // lintel over the door
+      else {
+        piece(c - w / 2, c + w / 2, WALL_H - 2.1, 2.1 + (WALL_H - 2.1) / 2);   // wall above the door
+        for (const side of [-1, 1]) box2(0.06, 2.1, 0.16, c + side * (w / 2 - 0.03), 1.05, 0, 0x3d4249);   // frame
+        box2(w, 0.06, 0.16, c, 2.1, 0, 0x3d4249);
+        const leaves = w > 1.8 ? [-1, 1] : [-1];   // double doors for wide openings; leaves stand open
+        for (const side of leaves) box2(0.04, 2.05, w > 1.8 ? w / 2 - 0.08 : 0.95, c + side * (w / 2 - 0.08), 1.025, (w > 1.8 ? w / 2 - 0.08 : 0.95) / 2 + 0.1, 0x8c6a4a);
+      }
       at = c + w / 2;
     }
     piece(at, b0, WALL_H, WALL_H / 2);
@@ -275,12 +531,15 @@ function buildLab() {
         slab(w - 2 * ins, 0.01, 0.08, x, 0.008, z + side * (d / 2 - ins), 0xffc400);
         slab(0.08, 0.01, d - 2 * ins, x + side * (w / 2 - ins), 0.008, z, 0xffc400);
       }
-    if (!fence) labelAt('Cell-' + (i + 1), x, z, 2.7);
+    if (!fence) { labelAt('Cell-' + (i + 1), x, z, 2.7); cellExtras(i, xa, xb, za, zb); }
     mk.add(labelAt(fence ? '+ Upload fence ' + (i - NCELLS + 1) : '+ Upload cell ' + (i + 1), x, z + (fence ? 0 : 0.8), 0, true));
     lab.add(mk);
     slotMarks[i] = mk;
   });
-  for (const [text, px, py] of ROOMS) label(text, px, py, 2.6);
+  for (const [text, px, py] of ROOMS) label(text, px, py, WALL_H - 0.4);
+  furnish();
+  flush(lab);
+  buildCeiling();
   refreshSlots();
 }
 
@@ -318,6 +577,7 @@ function relayout() {
 function syncLabUI() {
   $('labw').value = labSet.w;
   $('clear').value = labSet.clear;
+  $('ceilh').value = labSet.h;
 }
 syncLabUI();
 $('labw').onchange = e => {
@@ -326,6 +586,13 @@ $('labw').onchange = e => {
   labSet.w = v;
   remember();
   relayout();
+};
+$('ceilh').onchange = e => {
+  const v = parseFloat(e.target.value);
+  if (!(v >= 2.4 && v <= 8)) { e.target.value = labSet.h; return; }
+  labSet.h = v;
+  remember();
+  buildLab();
 };
 $('clear').onchange = e => {
   const v = parseFloat(e.target.value);
@@ -960,6 +1227,7 @@ renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);
   if (playing) cells.forEach(c => { c.mixer.timeScale = speed; c.mixer.update(dt); });
   menu.visible = renderer.xr.isPresenting;
+  if (ceilGroup) ceilGroup.visible = !(top && !renderer.xr.isPresenting);   // roof off in top view
   if (renderer.xr.isPresenting) vrInput(dt);
   else if (!top) walk(keys.has('KeyD') - keys.has('KeyA'), keys.has('KeyW') - keys.has('KeyS'), dt);
   renderer.render(scene, top && !renderer.xr.isPresenting ? topCam : camera);
