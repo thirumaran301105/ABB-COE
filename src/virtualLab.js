@@ -4,6 +4,8 @@ import { VRButton } from 'three/addons/webxr/VRButton.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import JSZip from 'jszip';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { findRobot, parseRapid, planProgram, RobotPlayer } from './rapidSim.js';
 
 export function initVirtualLab() {
 
@@ -47,6 +49,7 @@ scene.add(floor, new THREE.GridHelper(100, 100, 0x444444, 0x585d64));
 
 // ---------- cells ----------
 const loader = new GLTFLoader();
+loader.setMeshoptDecoder(MeshoptDecoder);   // lets compressed (smaller) .glb files load
 const cells = [];
 let playing = true;
 let saved = {};
@@ -1167,6 +1170,8 @@ function apply(c) {
 
 function removeCell(c, forget = true) {
   scene.remove(c.holder);
+  if (c.stand) scene.remove(c.stand);
+  if (c.panel) { scene.remove(c.panel); c.panel.material.map.dispose(); c.panel.material.dispose(); c.panel.geometry.dispose(); }
   cells.splice(cells.indexOf(c), 1);
   c.ui?.remove();
   if (forget) store('readwrite', o => o.delete(c.slot));
@@ -1233,13 +1238,151 @@ async function addCell(file, slot = slotIndex(file.name), bytes, persist = true)
   const mixer = new THREE.AnimationMixer(gltf.scene);
   gltf.animations.forEach(a => mixer.clipAction(a).play());
 
-  const c = { name: key, file: file.name, slot, holder, fix, mixer, t, raw: size };
+  const c = { name: key, file: file.name, slot, holder, fix, mixer, t, raw: size, robot: findRobot(gltf.scene), sim: null, run: true, hasAnim: gltf.animations.length > 0 };
   cells.push(c);
   apply(c);
   addControls(c);
+  makePanel(c);
   relayout();
   remember();
   if (persist) store('readwrite', o => o.put({ name: file.name, bytes }, slot));
+  if (c.robot) {   // a RAPID program saved on this device for this cell
+    const r = await store('readonly', o => o.get(200 + slot));
+    if (r && r.text && !c.sim) setRapid(c, r.text, r.label || 'saved program', false);
+  }
+}
+
+
+// ---------- a Play / Pause and Restart button standing in front of every cell (works in walk-only mode and in the headset) ----------
+const CPW = 1024, CPH = 400;
+function makePanel(c) {
+  const cv = document.createElement('canvas');
+  cv.width = CPW; cv.height = CPH;
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 1.6 * CPH / CPW), new THREE.MeshBasicMaterial({ map: tex, transparent: true, toneMapped: false }));
+  m.renderOrder = 5;
+  m.userData.cell = c;
+  m.visible = false;
+  scene.add(m);
+  c.panel = m;
+  // a stand, so the panel is not floating in the air
+  const g = new THREE.Group();
+  const steel = new THREE.MeshStandardMaterial({ color: 0x39424d, metalness: 0.6, roughness: 0.4 });
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.32, 0.05, 28), steel); base.position.y = 0.025;
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 1, 14), steel); pole.position.y = 0.5;
+  g.add(base, pole);
+  g.visible = false;
+  scene.add(g);
+  c.stand = g; c.pole = pole;
+  paintPanel(c);
+}
+function rr(g, x, y, w, h, r) { g.beginPath(); g.roundRect(x, y, w, h, r); }
+function paintPanel(c) {
+  if (!c.panel) return;
+  const cv = c.panel.material.map.image, g = cv.getContext('2d');
+  const running = playing && c.run, accent = running ? '#2fd37a' : '#ffb020';
+  g.clearRect(0, 0, CPW, CPH);
+  // card
+  let gr = g.createLinearGradient(0, 0, 0, CPH);
+  gr.addColorStop(0, '#202a37'); gr.addColorStop(1, '#0d1219');
+  g.fillStyle = gr; rr(g, 4, 4, CPW - 8, CPH - 8, 44); g.fill();
+  g.lineWidth = 6; g.strokeStyle = accent; g.stroke();
+  // header
+  g.textBaseline = 'middle';
+  g.fillStyle = accent; g.beginPath(); g.arc(62, 62, 17, 0, 7); g.fill();
+  g.globalAlpha = 0.28; g.beginPath(); g.arc(62, 62, 27, 0, 7); g.fill(); g.globalAlpha = 1;
+  g.fillStyle = '#fff'; g.font = 'bold 58px system-ui, Segoe UI, sans-serif';
+  g.fillText(c.name.replace(/^Cell-/, 'Cell ').slice(0, 26), 106, 60);
+  // status
+  const phase = running && c.sim ? c.sim.phase() : '';
+  const state = !playing ? 'Paused (all cells)' : !c.run ? 'Paused' : c.sim ? phase : c.hasAnim ? 'Animation running' : c.robot ? 'No RAPID program loaded' : '';
+  g.fillStyle = '#b8c7d9'; g.font = '38px system-ui, Segoe UI, sans-serif';
+  g.fillText(state, 40, 138);
+  // progress
+  if (c.sim) {
+    const f = Math.min(1, c.sim.t / c.sim.duration);
+    g.fillStyle = '#2b3645'; rr(g, 40, 176, CPW - 80, 22, 11); g.fill();
+    if (f > 0.005) { const bar = g.createLinearGradient(40, 0, CPW - 40, 0); bar.addColorStop(0, '#2f7dff'); bar.addColorStop(1, accent); g.fillStyle = bar; rr(g, 40, 176, Math.max(22, (CPW - 80) * f), 22, 11); g.fill(); }
+    g.fillStyle = '#8fa3b8'; g.font = '28px system-ui, Segoe UI, sans-serif'; g.textAlign = 'right';
+    g.fillText(Math.round(c.sim.t) + ' / ' + Math.round(c.sim.duration) + ' s', CPW - 40, 140); g.textAlign = 'left';
+  }
+  // buttons
+  const btn = (x, w, c1, c2) => { const b = g.createLinearGradient(0, 226, 0, 372); b.addColorStop(0, c1); b.addColorStop(1, c2); g.fillStyle = b; rr(g, x, 226, w, 146, 30); g.fill(); g.fillStyle = '#fff'; };
+  if (c.run) {
+    btn(34, 624, '#e0503f', '#a32a1e');
+    g.fillRect(100, 262, 26, 74); g.fillRect(142, 262, 26, 74);
+    g.font = 'bold 56px system-ui, Segoe UI, sans-serif'; g.fillText('Pause simulation', 200, 300);
+  } else {
+    btn(34, 624, '#2fd37a', '#16995a');
+    g.beginPath(); g.moveTo(100, 258); g.lineTo(100, 340); g.lineTo(166, 299); g.closePath(); g.fill();
+    g.font = 'bold 56px system-ui, Segoe UI, sans-serif'; g.fillText('Play simulation', 200, 300);
+  }
+  btn(684, 306, '#3b82f6', '#1f56b8');
+  g.strokeStyle = '#fff'; g.lineWidth = 10; g.lineCap = 'round'; g.beginPath(); g.arc(760, 299, 30, -2.3, 3.7); g.stroke();
+  g.fillStyle = '#fff'; g.beginPath(); g.moveTo(724, 254); g.lineTo(724, 292); g.lineTo(758, 270); g.closePath(); g.fill();
+  g.font = 'bold 48px system-ui, Segoe UI, sans-serif'; g.fillText('Restart', 812, 300);
+  c.panel.material.map.needsUpdate = true;
+}
+function panelAction(hit) {
+  const c = hit.object.userData.cell;
+  if (hit.uv.x < 0.655) {
+    c.run = !c.run;
+    if (c.run && !playing) setPlaying(true);
+  } else {
+    c.mixer.setTime(0); if (c.sim) c.sim.reset();
+    c.run = true; if (!playing) setPlaying(true);
+  }
+  paintPanel(c);
+}
+function panelsHit(origin, dir) {
+  ray.set(origin, dir);
+  const list = cells.filter(c => c.panel && c.panel.visible).map(c => c.panel);
+  return ray.intersectObjects(list, false)[0] || null;
+}
+const _bk = new THREE.Box3(), _v = new THREE.Vector3();
+function updatePanels() {
+  const cam = camera.getWorldPosition(_v);
+  const now = performance.now();
+  for (const c of cells) {
+    if (!c.panel) continue;
+    const vis = (!top || renderer.xr.isPresenting) && (c.sim || c.hasAnim || c.robot) && c.slot < NCELLS;
+    c.panel.visible = vis; c.stand.visible = vis;
+    if (!vis) continue;
+    const key = c.holder.position.x.toFixed(2) + c.holder.position.z.toFixed(2) + c.holder.scale.x.toFixed(3) + c.holder.rotation.y.toFixed(2) + c.t.ox + c.t.oz;
+    if (c.panelKey !== key) {
+      c.panelKey = key;
+      c.holder.updateMatrixWorld(true);
+      _bk.setFromObject(c.fix);
+      c.panelPos = new THREE.Vector3((_bk.min.x + _bk.max.x) / 2, 1.45, _bk.max.z + 0.95);   // stands in the walkway, clear of the fence
+    }
+    const d = Math.hypot(cam.x - c.panelPos.x, cam.z - c.panelPos.z), sc = THREE.MathUtils.clamp(d / 3.2, 1, 2.4);
+    c.panel.scale.set(sc, sc, 1);
+    c.panel.position.set(c.panelPos.x, 1.0 + 0.45 * sc, c.panelPos.z);
+    c.panel.rotation.y = Math.atan2(cam.x - c.panelPos.x, cam.z - c.panelPos.z);
+    c.stand.position.set(c.panelPos.x, 0, c.panelPos.z);
+    c.pole.scale.y = 1.0 + 0.45 * sc - 0.3; c.pole.position.y = c.pole.scale.y / 2;
+    if (c.sim && playing && c.run && now - (c.lastPaint || 0) > 250 && d < 25) { c.lastPaint = now; paintPanel(c); }
+  }
+}
+
+// Plan a RAPID program for the robot in this cell and start replaying it
+function setRapid(c, text, label, keep = true, entry = 'main') {
+  if (!c.robot) { say(c.name + ': this model has no robot data, so a RAPID program cannot move it.'); return; }
+  try {
+    const prog = parseRapid(text);
+    const plan = planProgram(c.robot, prog, entry || 'main');
+    if (!plan.samples.length) { say(c.name + ': ' + plan.warn.join('; ')); return; }
+    if (c.sim) { c.robot.node.remove(c.sim.bead, c.sim.spark); }
+    c.sim = new RobotPlayer(c.robot, plan);
+    c.rapidText = text;
+    const note = label + ': ' + Math.round(plan.duration) + ' s program' + (plan.warn.length ? ' (' + [...new Set(plan.warn)].join('; ') + ')' : '');
+    if (c.rapidInfo) c.rapidInfo.textContent = note;
+    say(c.name + ' - ' + note);
+    paintPanel(c);
+    if (keep) store('readwrite', o => o.put({ text, label }, 200 + c.slot));
+  } catch (e) { console.error(e); say(c.name + ': could not read that RAPID program (' + (e.message || e) + ')'); }
 }
 
 // restore cells saved on this device
@@ -1274,12 +1417,26 @@ async function loadSiteCells() {
     for (const [name, file] of Object.entries(m.cells || {})) {
       const slot = manifestSlot(name, file);
       say('Loading ' + file + '…');
-      const buf = await (await fetch('cells/' + file)).arrayBuffer();
+      const resp = await fetch('cells/' + file, { cache: 'no-cache' });
+      if (!resp.ok || (resp.headers.get('content-type') || '').includes('text/html')) throw new Error('cells/' + file + ' not found (HTTP ' + resp.status + ')');
+      const buf = await resp.arrayBuffer();
       await addCell({ name: file }, slot, buf, false);
+      // "rapid": { "Arc Welding Cell": ["CalibData.mod", "Module1.mod"] } plays a RAPID program on the robot in that cell
+      const rp = m.rapid && m.rapid[name];
+      const cell = cells.find(x => x.slot === slot);
+      if (rp && cell) {
+        const texts = [];
+        for (const f of [].concat(rp)) {
+          const rr = await fetch('cells/' + f, { cache: 'no-cache' });
+          if (!rr.ok) throw new Error('cells/' + f + ' not found (HTTP ' + rr.status + ')');
+          texts.push(await rr.text());
+        }
+        setRapid(cell, texts.join('\n'), [].concat(rp).join(' + '), false, m.entry && m.entry[name]);
+      }
     }
     say('');
     if (m.visitor) setVisitor(true);
-  } catch (e) { console.error(e); say('Some lab files could not be loaded from the website.'); }
+  } catch (e) { console.error(e); say('Could not load: ' + (e.message || 'some lab files') ); }
 }
 
 function addControls(c) {
@@ -1320,6 +1477,28 @@ function addControls(c) {
     fb.onclick = () => { c.t.ox = 0; c.t.oz = 0; relayout(); remember(); };   // the space grows to the model's size
     d.appendChild(fb);
   }
+  if (c.robot) {
+    const rl = document.createElement('label');
+    rl.className = 'file';
+    rl.textContent = 'RAPID program (.mod / .rspag)';
+    const ri = document.createElement('input');
+    ri.type = 'file'; ri.accept = '.mod,.modx,.prg,.txt,.rspag,.zip';
+    ri.onchange = async () => {
+      const f = ri.files[0]; ri.value = '';
+      if (!f) return;
+      try {
+        const text = /\.(rspag|zip)$/i.test(f.name) ? (await readRspag(f)).rapid.join('\n') : await f.text();
+        setRapid(c, text, f.name);
+      } catch (e) { say('Could not read ' + f.name); }
+    };
+    rl.appendChild(ri);
+    d.appendChild(rl);
+    const info = document.createElement('div');
+    info.className = 'rapidinfo';
+    info.textContent = 'Robot found - add its RAPID program to simulate it.';
+    d.appendChild(info);
+    c.rapidInfo = info;
+  }
   const del = document.createElement('button');
   del.textContent = 'Remove';
   del.onclick = () => removeCell(c);
@@ -1330,11 +1509,12 @@ function addControls(c) {
 
 async function readRspag(file) {
   // a Pack & Go file is a zip, and the station inside it (.rsstn) is another zip
-  const info = { name: file.name.replace(/\.rspag$/i, ''), glb: null, preview: null, streams: 0 };
+  const info = { name: file.name.replace(/\.(rspag|zip)$/i, ''), glb: null, preview: null, streams: 0, rapid: [] };
   const scan = async zip => {
     for (const [path, e] of Object.entries(zip.files)) {
       if (e.dir) continue;
-      if (!info.glb && /\.glb$/i.test(path)) info.glb = { name: path.split('/').pop(), bytes: await e.async('arraybuffer') };
+      if (/\.modx?$/i.test(path)) info.rapid.push(await e.async('string'));
+      else if (!info.glb && /\.glb$/i.test(path)) info.glb = { name: path.split('/').pop(), bytes: await e.async('arraybuffer') };
       else if (!info.preview && /preview\.png$/i.test(path)) info.preview = 'data:image/png;base64,' + await e.async('base64');
       else if (/\.gfx$/i.test(path)) info.streams++;
     }
@@ -1391,6 +1571,8 @@ async function uploadTo(f, slot) {
       const info = await readRspag(f);
       if (info.glb) {
         await addCell({ name: info.glb.name }, slot, info.glb.bytes);
+        const cc = cells.find(x => x.slot === slot);
+        if (cc && cc.robot && info.rapid.length) setRapid(cc, info.rapid.join('\n'), f.name);
         return say(f.name + ': found a 3D model inside and placed it in ' + slotName(slot) + '.');
       }
       if (info.preview) await showPreview(slot, info.name, info.preview);
@@ -1568,6 +1750,19 @@ renderer.xr.addEventListener('sessionstart', () => setTop(false));
 
 // ---------- VR movement ----------
 const ray = new THREE.Raycaster();
+// tap / click a button with the mouse or finger
+{
+  let down = null;
+  el.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY }; });
+  el.addEventListener('pointerup', e => {
+    if (!down || top || renderer.xr.isPresenting) return;
+    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y); down = null;
+    if (moved > 8) return;
+    ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), camera);
+    const h = ray.intersectObjects(cells.filter(c => c.panel && c.panel.visible).map(c => c.panel), false)[0];
+    if (h && h.uv.y < 0.43) panelAction(h);
+  });
+}
 const marker = new THREE.Mesh(new THREE.RingGeometry(0.18, 0.25, 32), new THREE.MeshBasicMaterial({ color: 0x33ff99 }));
 marker.rotation.x = -Math.PI / 2;
 marker.visible = false;
@@ -1617,6 +1812,7 @@ function setPlaying(v) {
   playing = v;
   $('play').textContent = playing ? 'Pause simulation' : 'Play simulation';
   drawMenu();
+  cells.forEach(paintPanel);
 }
 function setSpeed(v) {
   speed = THREE.MathUtils.clamp(v, 0.25, 4);
@@ -1624,7 +1820,7 @@ function setSpeed(v) {
   drawMenu();
 }
 function restartSim() {
-  cells.forEach(c => c.mixer.setTime(0));
+  cells.forEach(c => { c.mixer.setTime(0); if (c.sim) c.sim.reset(); });
   setPlaying(true);
 }
 function menuButton(ctl) {
@@ -1649,6 +1845,8 @@ for (let i = 0; i < 2; i++) {
   ctl.addEventListener('selectstart', () => {
     const b = menuButton(ctl);
     if (b) { b.run?.(); return; }          // pressed the menu: no teleport
+    const ph = panelsHit(ctl.getWorldPosition(new THREE.Vector3()), new THREE.Vector3(0, 0, -1).applyQuaternion(ctl.getWorldQuaternion(new THREE.Quaternion())));
+    if (ph && ph.uv.y < 0.43) { panelAction(ph); return; }   // pressed a cell's play button
     aiming = ctl;
   });
   ctl.addEventListener('selectend', () => {
@@ -1778,7 +1976,8 @@ applyPlan();
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);
-  if (playing) cells.forEach(c => { c.mixer.timeScale = speed; c.mixer.update(dt); });
+  if (playing) cells.forEach(c => { if (!c.run) return; c.mixer.timeScale = speed; c.mixer.update(dt); if (c.sim) c.sim.step(dt * speed); });
+  updatePanels();
   menu.visible = renderer.xr.isPresenting;
   updateDoors(dt);
   if (ceilGroup) ceilGroup.visible = !(top && !renderer.xr.isPresenting);   // roof off in top view

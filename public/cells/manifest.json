@@ -1,7 +1,13 @@
 {
   "visitor": true,
-  "layout":"layout.json",
+  "layout": "layout.json",
   "cells": {
     "Arc Welding Cell": "cell-4.glb"
+  },
+  "rapid": {
+    "Arc Welding Cell": ["CalibData.mod", "Module1.mod", "Positioner.mod"]
+  },
+  "entry": {
+    "Arc Welding Cell": "WeldBothSides"
   }
 }

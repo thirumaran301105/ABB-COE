@@ -174,3 +174,5 @@ input[type="file"] {
 #pad button.on {
   background: rgba(51, 120, 246, 0.85);
 }
+
+.rapidinfo { font-size: 12px; opacity: .8; margin: 4px 0; }
