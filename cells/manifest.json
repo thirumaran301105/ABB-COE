@@ -1,0 +1,7 @@
+{
+  "visitor": true,
+  "layout":"layout.json",
+  "cells": {
+    "Arc Welding Cell": "cell-4.glb"
+  }
+}
